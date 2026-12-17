@@ -3,13 +3,36 @@
 // override both). Log: marz\logs\run_play.log.
 #include <windows.h>
 
+#include <cstring>
 #include <fstream>
 #include <string>
+
+// Older Windows SDK headers lack this flag (Windows 11).
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
 
 static void setDefault(const wchar_t *name, const std::wstring &value)
 {
     if (GetEnvironmentVariableW(name, nullptr, 0) == 0)
         SetEnvironmentVariableW(name, value.c_str());
+}
+
+// Tells Windows not to power-throttle the game: no EcoQoS (laptop efficiency cores, lower clocks) and its timer
+// resolution requests kept. Windows 10 does not know the timer flag and refuses the whole call, so that part goes
+// separately; Windows 10 before 1709 has no power throttling at all. Returns the line for the log.
+static const char *disablePowerThrottling(HANDLE process)
+{
+    PROCESS_POWER_THROTTLING_STATE state{};
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    state.StateMask = 0;
+    if (SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state)))
+        return "[marz] power throttling: off (no EcoQoS, timer resolution kept)\r\n";
+    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    if (SetProcessInformation(process, ProcessPowerThrottling, &state, sizeof(state)))
+        return "[marz] power throttling: off (no EcoQoS)\r\n";
+    return "[marz] power throttling: not changed\r\n";
 }
 
 static int fail(const std::wstring &text)
@@ -101,8 +124,14 @@ int wmain(int argc, wchar_t **argv)
     const std::wstring runner = bin + L"\\ps2EntryRunner.exe";
     std::wstring cmd = L"\"" + runner + L"\" \"" + elf + L"\"" + runnerArgs;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(runner.c_str(), cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, bin.c_str(), &si, &pi))
+    // Started suspended so the setting is in place before the game runs.
+    if (!CreateProcessW(runner.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, bin.c_str(), &si,
+                        &pi))
         return fail(L"Could not start " + runner);
+    const char *throttling = disablePowerThrottling(pi.hProcess);
+    DWORD written = 0;
+    WriteFile(log, throttling, static_cast<DWORD>(strlen(throttling)), &written, nullptr);
+    ResumeThread(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
